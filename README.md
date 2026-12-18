@@ -1,6 +1,9 @@
 # Rydberg_Spacing
 LLM post-training for choosing optimal Rydberg atom spacing in a noisy environment
 
+![Rydberg Blockade](https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcS5dX-GAvpNqQc7ctMTT05xNss4VIJmT1PAzWCN4J_2aUjeHd_BKXaKhnj5&s=10)
+> [Diagram of a Rydberg blockade](https://www.researchgate.net/publication/373873020_Multi-qubit_gates_for_Rydberg_atoms_and_applications_in_Entanglement_measurements)
+
 ## Task Statement
 
 ```
@@ -168,4 +171,4 @@ Currently that shell is pinned to `sm_86` (the RTX 3060 Ti) to keep the CUDA bui
 
 ## Use of AI Tools
 
-I used AI coding and review tools (Anthropic's Opus & Google's Neon) throughout, mainly for scaffolding the harness and notebook, debugging transformers API changes, and drafting parts of this write-up. All of the physics equations, anti-leakage checks, experiments, and failure analysis were verified directly against the code, the test suite, and the saved metrics.
+I used AI coding and review tools (Anthropic's Opus & Google's Neon) throughout, mainly for writing up the hefty sections of the code, debugging, and drafting parts of this write-up. All of the physics equations, anti-leakage checks, experiments, and failure analysis were verified directly against the code, the test suite, and the saved metrics.
