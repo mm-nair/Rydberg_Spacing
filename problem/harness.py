@@ -178,4 +178,5 @@ if __name__ == "__main__":
     assert episode["parse_errors"] == 0
     assert episode["env_errors"] == 0
     assert evaluation["score"] > 0.98
+    
     print(f"Replay check passed: score={evaluation['score']:.5f}, calls={episode['calls_used']}")
