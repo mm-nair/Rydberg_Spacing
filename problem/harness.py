@@ -3,228 +3,179 @@ import textwrap
 
 import numpy as np
 
-from problem.environment import (
-    AgentInterface,
-    MAX_MEASURABLE_SHIFT_MHZ,
-    MEASUREMENT_BUDGET,
-    RydbergEnvironment,
-)
+from problem.environment import AgentInterface, MAX_MEASURABLE_SHIFT_MHZ, MEASUREMENT_BUDGET, RydbergEnvironment
 from problem.solvers import reference_solver
 
-DEFAULT_MAX_TURNS = 14
+MAX_TURNS = 14
 
 SYSTEM_PROMPT = textwrap.dedent(f"""
-    You are calibrating the atom spacing r of a neutral-atom Rydberg array to minimize gate error.
-    On each turn, briefly state your updated C6 and w estimate in 1-2 short lines, then end EVERY reply with EXACTLY ONE command on the final line:
-    SHIFT <r>
-    SPILL <r>
-    SUBMIT <r>
-    Avoid shift saturation (>= {MAX_MEASURABLE_SHIFT_MHZ:g} MHz) and noise floors, adapt probe spacings from prior readings, and SUBMIT <r> once you have enough information or when budget hits 0.
+    You are calibrating the atom spacing r of a Rydberg atom array to minimize gate error.
+    Each turn, state your updated C6 and w estimates in 1-2 short lines.
+    End every reply with exactly one command on the final line: SHIFT <r>, SPILL <r>, or SUBMIT <r>.
+    Avoid shift saturation (>= {MAX_MEASURABLE_SHIFT_MHZ:g} MHz) and the noise floors, adapt probe spacings from prior readings, and SUBMIT <r> once you have enough information or when the budget hits 0.
 """).strip()
 
-THINK_BLOCK_PATTERN = re.compile(r"<think>.*?(?:</think>|$)", flags=re.DOTALL | re.IGNORECASE)
-ACTION_PATTERN = re.compile(
-    r"(?<![A-Za-z0-9_])(SHIFT|SPILL|SUBMIT)[*`_:\s]+([+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?|[+-]?(?:nan|inf))(?!(?:\.\d|[A-Za-z0-9_]))",
-    flags=re.IGNORECASE,
-)
+NO_COMMAND_FEEDBACK = "ERROR: no valid command found. End your reply with SHIFT <r>, SPILL <r>, or SUBMIT <r>."
+
+THINK_BLOCK_PATTERN = re.compile(r"<think>.*?(</think>|$)", re.DOTALL | re.IGNORECASE)
+ACTION_PATTERN = re.compile(r"\b(SHIFT|SPILL|SUBMIT)\b[\s*`:_]*([-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?|nan|inf)", re.IGNORECASE)
 
 def parse_action(reply: str) -> str | None:
-    cleaned = THINK_BLOCK_PATTERN.sub("", reply)
-    matches = ACTION_PATTERN.findall(cleaned)
+    visible_reply = THINK_BLOCK_PATTERN.sub("", reply)
+    matches = ACTION_PATTERN.findall(visible_reply)
     if not matches:
         return None
-    command, raw_number = matches[-1]
-    return f"{command.upper()} {raw_number}"
 
-def run_episode(agent: AgentInterface, generate_fn, max_turns: int = DEFAULT_MAX_TURNS) -> dict:
+    command, spacing_text = matches[-1]
+    return f"{command.upper()} {spacing_text}"
+
+def run_episodes(agents: list[AgentInterface], generate_batch_fn, max_turns: int = MAX_TURNS) -> list[dict]:
+    episodes = []
+    for agent in agents:
+        episodes.append({
+            "messages": [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": agent.prompt()},
+            ],
+            "turns": 0,
+            "parse_errors": 0,
+            "env_errors": 0,
+            "actions": [],
+        })
+
+    for _ in range(max_turns):
+        active = [index for index, agent in enumerate(agents) if not agent.is_done]
+        if not active:
+            break
+
+        replies = generate_batch_fn([episodes[index]["messages"] for index in active])
+        for index, reply in zip(active, replies):
+            episode = episodes[index]
+            episode["messages"].append({"role": "assistant", "content": reply})
+            episode["turns"] += 1
+
+            action = parse_action(reply)
+            if action is None:
+                episode["parse_errors"] += 1
+                episode["messages"].append({"role": "user", "content": NO_COMMAND_FEEDBACK})
+                continue
+
+            observation = agents[index].step(action)
+            episode["actions"].append(action)
+            if observation.startswith("ERROR:"):
+                episode["env_errors"] += 1
+            episode["messages"].append({"role": "user", "content": observation})
+
+    for agent, episode in zip(agents, episodes):
+        episode["submitted_spacing_um"] = agent.submitted_spacing_um
+        episode["is_done"] = agent.is_done
+        episode["calls_used"] = len(agent.history)
+
+    return episodes
+
+def run_episode(agent: AgentInterface, generate_fn, max_turns: int = MAX_TURNS) -> dict:
+    return run_episodes([agent], lambda batch: [generate_fn(messages) for messages in batch], max_turns)[0]
+
+def _sft_reasoning(kind: str, last_values: dict, est_c6: float | None, est_w: float | None) -> str:
+    if kind == "shift" and last_values["shift"] is None:
+        return "Probe mid-range shift to locate C6 without saturating."
+    elif kind == "shift" and last_values["shift"] >= MAX_MEASURABLE_SHIFT_MHZ:
+        return f"Prior shift saturated; step outward, est C6={est_c6:.2e}, target ~40 MHz."
+    elif kind == "shift":
+        return f"Got {last_values['shift']:.4g} MHz -> est C6={est_c6:.2e}, target ~40 MHz."
+    elif kind == "spill" and last_values["spill"] is None:
+        return f"Est C6={est_c6:.2e}. Now probe mid-range spill to locate beam waist w."
+    elif kind == "spill":
+        return f"Got {last_values['spill']:.4g} -> est w={est_w:.2f} um; refine near S~0.10."
+    elif kind == "submit":
+        return f"Final est C6={est_c6:.2e}, w={est_w:.2f} um. Minimizing expected gate error."
+
+    raise ValueError(f"Unknown trace kind '{kind}'.")
+
+def generate_sft_trajectory(seed: int, measurement_budget: int = MEASUREMENT_BUDGET, solver_fn=reference_solver) -> dict:
+    trace = []
+    trace_environment = RydbergEnvironment(seed=seed, measurement_budget=measurement_budget)
+    solver_fn(trace_environment.agent, trace=trace)
+
+    replay_environment = RydbergEnvironment(seed=seed, measurement_budget=measurement_budget)
+    agent = replay_environment.agent
     messages = [
         {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user", "content": agent.prompt()},
     ]
-    turns = 0
-    parse_errors = 0
-    env_errors = 0
-    actions: list[str] = []
 
-    while not agent.is_done and turns < max_turns:
-        reply = generate_fn(messages)
-        turns += 1
-        messages.append({"role": "assistant", "content": reply})
-
-        action = parse_action(reply)
-        if action is None:
-            parse_errors += 1
-            messages.append({
-                "role": "user",
-                "content": "ERROR: no valid command found. End your reply with SHIFT <r>, SPILL <r>, or SUBMIT <r>.",
-            })
-        else:
-            actions.append(action)
-            observation = agent.step(action)
-            if observation.startswith("ERROR:"):
-                env_errors += 1
-            messages.append({"role": "user", "content": observation})
-
-    return {
-        "messages": messages,
-        "submitted_spacing_um": agent.submitted_spacing_um,
-        "is_done": agent.is_done,
-        "turns": turns,
-        "calls_used": len(agent.history),
-        "parse_errors": parse_errors,
-        "env_errors": env_errors,
-        "actions": actions,
-    }
-
-def _format_assistant_turn(
-    entry: dict,
-    est_c6: float | None,
-    est_w: float | None,
-    last_shift: dict | None,
-    last_spill: dict | None,
-) -> tuple[str, str]:
-    kind = entry["kind"]
-    spacing_um = entry["spacing_um"]
-
-    if kind == "shift":
-        command = f"SHIFT {spacing_um:.3f}"
-        if last_shift is None:
-            thought = "Probe mid-range shift to locate C6 without saturating."
-        elif last_shift["saturated"]:
-            thought = f"Prior shift saturated; step outward, est C6={est_c6:.2e}, target ~40 MHz."
-        else:
-            thought = f"Got {last_shift['value']:.4g} MHz -> est C6={est_c6:.2e}, target ~40 MHz."
-    elif kind == "spill":
-        command = f"SPILL {spacing_um:.3f}"
-        if last_spill is None:
-            if est_c6 is not None:
-                thought = f"Est C6={est_c6:.2e}. Now probe mid-range spill to locate beam waist w."
-            else:
-                thought = "Probe mid-range spill to locate beam waist w."
-        else:
-            thought = f"Got {last_spill['value']:.4g} -> est w={est_w:.2f} um; refine near S~0.10."
-    elif kind == "submit":
-        command = f"SUBMIT {spacing_um:.3f}"
-        final_c6 = entry["est_c6"] if est_c6 is None else est_c6
-        final_w = entry["est_w"] if est_w is None else est_w
-        thought = f"Final est C6={final_c6:.2e}, w={final_w:.2f} um. Minimizing expected gate error."
-    else:
-        raise ValueError(f"Unknown trace kind '{kind}'.")
-
-    return f"{thought}\n{command}", command
-
-def generate_sft_trajectory(seed: int, measurement_budget: int = MEASUREMENT_BUDGET, solver_fn=reference_solver) -> dict:
-    env_trace = RydbergEnvironment(seed=seed, measurement_budget=measurement_budget)
-    trace: list[dict] = []
-    solver_fn(env_trace.agent, trace=trace)
-
-    env_replay = RydbergEnvironment(seed=seed, measurement_budget=measurement_budget)
-    messages = [
-        {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": env_replay.agent.prompt()},
-    ]
-
+    last_values = {"shift": None, "spill": None}
     est_c6 = None
     est_w = None
-    last_shift = None
-    last_spill = None
 
     for entry in trace:
-        reply, command = _format_assistant_turn(entry, est_c6, est_w, last_shift, last_spill)
-        messages.append({"role": "assistant", "content": reply})
+        kind = entry["kind"]
+        command = f"{kind.upper()} {entry['spacing_um']:.3f}"
+        reasoning = _sft_reasoning(kind, last_values, est_c6, est_w)
 
-        observation = env_replay.agent.step(command)
-        messages.append({"role": "user", "content": observation})
+        messages.append({"role": "assistant", "content": f"{reasoning}\n{command}"})
+        messages.append({"role": "user", "content": agent.step(command)})
 
-        if entry["kind"] == "shift":
-            last_shift = env_replay.agent.history[-1]
-            est_c6 = entry["est_c6"]
-        elif entry["kind"] == "spill":
-            last_spill = env_replay.agent.history[-1]
-            est_w = entry["est_w"]
+        if kind != "submit":
+            last_values[kind] = agent.history[-1]["value"]
+        est_c6 = entry["est_c6"]
+        est_w = entry["est_w"]
 
     return {
         "seed": seed,
         "messages": messages,
-        "evaluation": env_replay.evaluate(),
-        "calls_used": len(env_replay.agent.history),
+        "evaluation": replay_environment.evaluate(),
+        "calls_used": len(agent.history),
     }
 
-def build_sft_dataset(seeds, measurement_budget: int = MEASUREMENT_BUDGET, solver_fn=reference_solver) -> list[dict]:
-    return [generate_sft_trajectory(seed, measurement_budget=measurement_budget, solver_fn=solver_fn) for seed in seeds]
+def build_sft_dataset(seeds, measurement_budget: int = MEASUREMENT_BUDGET) -> list[dict]:
+    return [generate_sft_trajectory(seed, measurement_budget) for seed in seeds]
 
-def evaluate_agent(seeds, generate_fn, measurement_budget: int = MEASUREMENT_BUDGET, max_turns: int = DEFAULT_MAX_TURNS) -> dict:
+def evaluate_agent(seeds, generate_batch_fn, measurement_budget: int = MEASUREMENT_BUDGET, max_turns: int = MAX_TURNS, batch_size: int = 64) -> dict:
+    seeds = list(seeds)
     episodes = []
-    scores = []
-    valid_flags = []
-    calls_used = []
-    parse_errors = []
-    env_errors = []
-    valid_excess_errors = []
 
-    for seed in seeds:
-        environment = RydbergEnvironment(seed=seed, measurement_budget=measurement_budget)
-        episode = run_episode(environment.agent, generate_fn, max_turns=max_turns)
-        evaluation = environment.evaluate()
+    for start in range(0, len(seeds), batch_size):
+        batch_seeds = seeds[start:start + batch_size]
+        environments = [RydbergEnvironment(seed=seed, measurement_budget=measurement_budget) for seed in batch_seeds]
+        batch_episodes = run_episodes([environment.agent for environment in environments], generate_batch_fn, max_turns)
 
-        scores.append(evaluation["score"])
-        valid_flags.append(1.0 if evaluation["valid"] else 0.0)
-        calls_used.append(episode["calls_used"])
-        parse_errors.append(episode["parse_errors"])
-        env_errors.append(episode["env_errors"])
-        if evaluation["excess_gate_error"] is not None:
-            valid_excess_errors.append(evaluation["excess_gate_error"])
+        for seed, environment, episode in zip(batch_seeds, environments, batch_episodes):
+            episodes.append({"seed": seed, "evaluation": environment.evaluate(), **episode})
 
-        episodes.append({
-            "seed": seed,
-            "evaluation": evaluation,
-            "turns": episode["turns"],
-            "calls_used": episode["calls_used"],
-            "parse_errors": episode["parse_errors"],
-            "env_errors": episode["env_errors"],
-            "actions": episode["actions"],
-            "messages": episode["messages"],
-        })
+    scores = [episode["evaluation"]["score"] for episode in episodes]
+    excess_gate_errors = [episode["evaluation"]["excess_gate_error"] for episode in episodes if episode["evaluation"]["valid"]]
 
-    scores_arr = np.array(scores, dtype=float)
     summary = {
-        "mean_score": float(np.mean(scores_arr)) if len(scores_arr) else 0.0,
-        "median_score": float(np.median(scores_arr)) if len(scores_arr) else 0.0,
-        "p10_score": float(np.percentile(scores_arr, 10)) if len(scores_arr) else 0.0,
-        "valid_submission_rate": float(np.mean(valid_flags)) if valid_flags else 0.0,
-        "mean_calls_used": float(np.mean(calls_used)) if calls_used else 0.0,
-        "mean_parse_errors": float(np.mean(parse_errors)) if parse_errors else 0.0,
-        "mean_env_errors": float(np.mean(env_errors)) if env_errors else 0.0,
-        "mean_excess_gate_error": float(np.mean(valid_excess_errors)) if valid_excess_errors else None,
+        "mean_score": np.mean(scores),
+        "median_score": np.median(scores),
+        "p10_score": np.percentile(scores, 10),
+        "valid_submission_rate": np.mean([episode["evaluation"]["valid"] for episode in episodes]),
+        "mean_calls_used": np.mean([episode["calls_used"] for episode in episodes]),
+        "mean_parse_errors": np.mean([episode["parse_errors"] for episode in episodes]),
+        "mean_env_errors": np.mean([episode["env_errors"] for episode in episodes]),
+        "mean_excess_gate_error": np.mean(excess_gate_errors) if excess_gate_errors else None,
     }
 
-    return {
-        "summary": summary,
-        "episodes": episodes,
-    }
+    return {"summary": summary, "episodes": episodes}
 
 if __name__ == "__main__":
     trajectory = generate_sft_trajectory(seed=42)
     messages = trajectory["messages"]
 
     for message in messages:
-        print(f"[{message['role'].upper()}]")
-        print(message["content"])
-        print()
+        print(f"[{message['role'].upper()}]\n{message['content']}\n")
 
     total_chars = sum(len(message["content"]) for message in messages)
-    approx_tokens = total_chars / 4.0
-    print(f"Total chars: {total_chars} (~{approx_tokens:.0f} tokens)")
-    print(f"Trajectory eval: {trajectory['evaluation']}")
+    print(f"Total chars: {total_chars} (~{total_chars / 4:.0f} tokens)")
+    print(f"Trajectory evaluation: {trajectory['evaluation']}")
 
-    assistant_replies = [message["content"] for message in messages if message["role"] == "assistant"]
-    reply_iter = iter(assistant_replies)
+    replies = iter(message["content"] for message in messages if message["role"] == "assistant")
+    environment = RydbergEnvironment(seed=42)
+    episode = run_episode(environment.agent, lambda _: next(replies))
+    evaluation = environment.evaluate()
 
-    env_check = RydbergEnvironment(seed=42)
-    replay = run_episode(env_check.agent, lambda _: next(reply_iter))
-    replay_eval = env_check.evaluate()
-
-    assert replay["parse_errors"] == 0
-    assert replay["env_errors"] == 0
-    assert replay_eval["score"] > 0.98
-    print(f"Replay check passed: score={replay_eval['score']:.5f}, calls={replay['calls_used']}")
+    assert episode["parse_errors"] == 0
+    assert episode["env_errors"] == 0
+    assert evaluation["score"] > 0.98
+    print(f"Replay check passed: score={evaluation['score']:.5f}, calls={episode['calls_used']}")

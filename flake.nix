@@ -18,6 +18,16 @@
         system:
         let
           pkgs = import nixpkgs { inherit system; };
+          trainingPkgs = import nixpkgs {
+            inherit system;
+            config.allowUnfree = true;
+            config.cudaCapabilities = [ "8.6" ];
+          };
+          trainingPython = trainingPkgs.python3.override {
+            packageOverrides = pythonFinal: pythonPrevious: {
+              torch = pythonPrevious.torch-bin;
+            };
+          };
           coreEvalPythonPackages = pythonPackages: with pythonPackages; [
             numpy
             scipy
@@ -33,6 +43,8 @@
               trl
               datasets
               accelerate
+              ipykernel
+              nbconvert
             ]);
         in
         {
@@ -46,9 +58,9 @@
             '';
           };
 
-          training = pkgs.mkShell {
+          training = trainingPkgs.mkShell {
             packages = [
-              (pkgs.python3.withPackages trainingPythonPackages)
+              (trainingPython.withPackages trainingPythonPackages)
             ];
 
             shellHook = ''

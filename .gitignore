@@ -1,1 +1,3 @@
 .direnv/
+results/lora_*/
+results/checkpoints_*/

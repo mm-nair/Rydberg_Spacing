@@ -492,14 +492,14 @@ def test_generate_sft_trajectory_replay_and_no_leakage():
 def test_evaluate_agent_handles_valid_and_invalid_episodes():
     call_count = 0
 
-    def flaky_model(messages):
+    def flaky_batch_model(batch):
         nonlocal call_count
         call_count += 1
         if call_count == 1:
-            return "SUBMIT 4.6"
-        return "gibberish output"
+            return ["SUBMIT 4.6"] + ["gibberish output"] * (len(batch) - 1)
+        return ["gibberish output"] * len(batch)
 
-    result = evaluate_agent([10, 11], flaky_model, max_turns=2)
+    result = evaluate_agent([10, 11], flaky_batch_model, max_turns=2)
     summary = result["summary"]
 
     assert summary["valid_submission_rate"] == pytest.approx(0.5)
